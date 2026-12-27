@@ -1,0 +1,4 @@
+configuration:
+  code:
+    name: Link code
+    description: Copy it from Settings, Home Assistant, in the family app. It works once, within an hour. Leave it here afterwards.

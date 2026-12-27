@@ -1,0 +1,194 @@
+/**
+ * Links Home Assistant to the family's database. It only calls out. Plain Node 24, no packages.
+ * States go up when they change. A ping on a channel with an unguessable name says that a command is waiting, and the
+ * command itself is fetched with this connector's own key. If pings do not work, it looks every few seconds.
+ */
+import { readFileSync, writeFileSync } from 'node:fs'
+import { pathToFileURL } from 'node:url'
+
+export const VERSION = '1.0.0'
+type Data = Record<string, unknown>
+type Entity = { entity_id: string; state: string; attributes: Data }
+type Command = { id: string; domain: string; service: string; data: Data }
+type Link = { url: string; anon: string; key: string; topic: string }
+
+/** A second lock on the door: whatever the database asks, nothing outside this list is ever done. */
+const SERVICES: Record<string, string[]> = {
+  light: ['turn_on', 'turn_off'], switch: ['turn_on', 'turn_off'], fan: ['turn_on', 'turn_off', 'set_percentage'], media_player: ['turn_on', 'turn_off'],
+  climate: ['turn_on', 'turn_off', 'set_temperature', 'set_hvac_mode', 'set_fan_mode'], scene: ['turn_on'], script: ['turn_on'], automation: ['trigger'],
+}
+const FIELDS = ['entity_id', 'brightness_pct', 'color_temp_kelvin', 'percentage', 'temperature', 'hvac_mode', 'fan_mode']
+export const permitted = (c: Command) => Object.hasOwn(SERVICES, c.domain) && SERVICES[c.domain].includes(c.service) && !!c.data && Object.keys(c.data).every(k => FIELDS.includes(k))
+  && [c.data.entity_id].flat().every(i => typeof i === 'string' && i.startsWith(`${c.domain}.`)) && [c.data.entity_id].flat().length > 0
+
+/** `null` sends every device of that kind. A list sends only those device classes. */
+const SHARED: Record<string, string[] | null> = { light: null, switch: null, fan: null, media_player: null, climate: null, scene: null, script: null, automation: null, lock: null, binary_sensor: ['door', 'window', 'garage_door', 'opening', 'moisture'], sensor: ['temperature', 'humidity'] }
+const ATTRIBUTES = ['friendly_name', 'device_class', 'unit_of_measurement', 'brightness', 'color_temp_kelvin', 'min_color_temp_kelvin', 'max_color_temp_kelvin', 'supported_color_modes', 'percentage', 'temperature', 'current_temperature', 'min_temp', 'max_temp', 'hvac_modes', 'fan_mode', 'fan_modes']
+type Registered = { entity_id: string; area_id: string | null; device_id: string | null; hidden_by: string | null; entity_category: string | null }
+
+export function shareable(e: Entity, r?: Registered) {
+  const domain = e.entity_id.split('.')[0], classes = SHARED[domain]
+  if (!Object.hasOwn(SHARED, domain) || r?.hidden_by || r?.entity_category) return false
+  if (classes && !classes.includes(String(e.attributes.device_class))) return false
+  // A group only repeats devices that are sent on their own.
+  return domain === 'scene' || !Array.isArray(e.attributes.entity_id)
+}
+export const trim = (e: Entity, area: string | null) => ({ entity_id: e.entity_id, state: e.state, area, attributes: Object.fromEntries(ATTRIBUTES.flatMap(k => (e.attributes[k] == null ? [] : [[k, e.attributes[k]]]))) })
+
+const pause = (ms: number) => new Promise(r => setTimeout(r, ms))
+class Refused extends Error {}
+async function rpc(l: { url: string; anon: string }, name: string, body: object) {
+  const r = await fetch(`${l.url}/rest/v1/rpc/${name}`, { method: 'POST', headers: { apikey: l.anon, 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(15_000) })
+  const text = await r.text()
+  if (r.ok) return text ? JSON.parse(text) : null
+  let why = `The database answered ${r.status}`
+  try { why = JSON.parse(text).message ?? why } catch { /* not JSON */ }
+  throw r.status === 401 || r.status === 403 ? new Refused(why) : new Error(why)
+}
+/** The link code holds the database's address, its publishable key and a one-time code. */
+export function readCode(code: string) {
+  try {
+    const { u, k, c } = JSON.parse(Buffer.from(code.trim(), 'base64url').toString()) as Record<string, string>
+    if (/^https?:\/\/[^/]+$/.test(u) && k && c) return { url: u, anon: k, code: c }
+  } catch { /* fall through */ }
+  throw new Error('That link code is not complete. Copy it again from the family app')
+}
+export async function claim(code: string): Promise<Link> {
+  const { url, anon, code: once } = readCode(code), got = await rpc({ url, anon }, 'bridge_claim', { code: once })
+  return { url, anon, key: got.key, topic: got.topic }
+}
+
+export function run(o: { ha: string; token: string; link: Link; log?: (s: string) => void; pollMs?: number }) {
+  const log = o.log ?? console.log, l = o.link
+  const states = new Map<string, Entity>(), changed = new Set<string>(), waiting = new Map<number, { ok: (v: unknown) => void; fail: (e: Error) => void }>()
+  let registry = new Map<string, Registered>(), devices = new Map<string, string | null>(), results: { id: string; error: string | null }[] = []
+  let ha: WebSocket | null = null, online = false, id = 0, stopped = false, everything = true, busy = false, again = false, last = 0, failures = 0, joined = false, soon: NodeJS.Timeout | undefined, reread: NodeJS.Timeout | undefined
+
+  // Home Assistant
+  const ask = (m: Data) => new Promise<any>((ok, fail) => {
+    if (ha?.readyState !== WebSocket.OPEN) return fail(new Error('Home Assistant is not reachable'))
+    const n = ++id, late = setTimeout(() => { waiting.delete(n); fail(new Error('Home Assistant did not answer in time')) }, 10_000)
+    waiting.set(n, { ok: v => { clearTimeout(late); ok(v) }, fail: e => { clearTimeout(late); fail(e) } })
+    ha.send(JSON.stringify({ id: n, ...m }))
+  })
+  async function readAll() {
+    const [es, ds, all] = await Promise.all([ask({ type: 'config/entity_registry/list' }), ask({ type: 'config/device_registry/list' }), ask({ type: 'get_states' })])
+    registry = new Map((es as Registered[]).map(e => [e.entity_id, e]))
+    devices = new Map((ds as { id: string; area_id: string | null }[]).map(d => [d.id, d.area_id]))
+    states.clear()
+    for (const e of all as Entity[]) states.set(e.entity_id, e)
+    everything = true
+  }
+  const area = (entity: string) => { const r = registry.get(entity); return r?.area_id ?? (r?.device_id ? devices.get(r.device_id) ?? null : null) }
+  const wake = () => { soon ??= setTimeout(() => { soon = undefined; void sync() }, 150) }
+  async function followHome() {
+    for (let wait = 1000; !stopped; wait = Math.min(wait * 2, 60_000)) {
+      await new Promise<void>(closed => {
+        const ws = (ha = new WebSocket(o.ha))
+        ws.onmessage = async ({ data }) => {
+          const m = JSON.parse(String(data))
+          if (m.type === 'auth_required') ws.send(JSON.stringify({ type: 'auth', access_token: o.token }))
+          else if (m.type === 'auth_invalid') log('Home Assistant did not accept this connector')
+          else if (m.type === 'auth_ok') {
+            try {
+              await Promise.all(['state_changed', 'entity_registry_updated', 'device_registry_updated'].map(event_type => ask({ type: 'subscribe_events', event_type })))
+              await readAll()
+              online = true; wait = 1000; log(`Connected to Home Assistant, ${[...states.values()].filter(e => shareable(e, registry.get(e.entity_id))).length} devices shared`); wake()
+            } catch (e) { log(`Home Assistant: ${(e as Error).message}`); ws.close() }
+          } else if (m.type === 'result') {
+            const w = waiting.get(m.id); waiting.delete(m.id)
+            if (m.success) w?.ok(m.result); else w?.fail(new Error(m.error?.message ?? 'Home Assistant refused'))
+          } else if (m.type === 'event' && m.event.event_type === 'state_changed') {
+            const { entity_id, new_state } = m.event.data
+            if (!new_state) { states.delete(entity_id); everything = true; return wake() }
+            const before = states.get(entity_id), r = registry.get(entity_id)
+            states.set(entity_id, new_state)
+            if (shareable(new_state, r) && (!before || JSON.stringify(trim(before, null)) !== JSON.stringify(trim(new_state, null)))) { changed.add(entity_id); wake() }
+          } else if (m.type === 'event') { clearTimeout(reread); reread = setTimeout(() => void readAll().then(wake, () => {}), 2000) }
+        }
+        ws.onerror = () => {}
+        ws.onclose = () => closed()
+      })
+      for (const w of waiting.values()) w.fail(new Error('Home Assistant is not reachable'))
+      waiting.clear()
+      if (online) { online = false; log('Home Assistant went away. Trying again'); wake() }
+      if (!stopped) await pause(wait)
+    }
+  }
+  async function obey(c: Command) {
+    let error: string | null = null
+    if (!permitted(c)) error = 'That action is not supported'
+    else try { await ask({ type: 'call_service', domain: c.domain, service: c.service, service_data: c.data }) } catch (e) { error = (e as Error).message }
+    results.push({ id: c.id, error }); wake()
+  }
+
+  // The family's database
+  async function sync(): Promise<void> {
+    if (busy) { again = true; return }
+    busy = true
+    const full = everything && online, list = full ? [...states.keys()] : [...changed], sent = results
+    results = []; if (full) everything = false
+    changed.clear()
+    const send = list.flatMap(i => { const e = states.get(i); return e && shareable(e, registry.get(i)) ? [trim(e, area(i))] : [] })
+    try {
+      const todo = await rpc(l, 'bridge_sync', { key: l.key, states: send, everything: full, ha_online: online, results: sent, version: VERSION }) as Command[]
+      if (failures) log('Connected to the family app again')
+      failures = 0; last = Date.now()
+      for (const c of todo) void obey(c)
+    } catch (e) {
+      everything = true; results = [...sent, ...results]; again = false; last = Date.now()
+      if (!failures++) log(e instanceof Refused ? `${e.message}. Make a new link code in the family app` : `The family app is not reachable: ${(e as Error).message}`)
+    }
+    busy = false
+    if (again) { again = false; return sync() }
+  }
+  const tick = setInterval(() => { if (Date.now() - last > (failures ? Math.min(5000 * 2 ** failures, 120_000) : joined ? 10_000 : o.pollMs ?? 4000)) void sync() }, Math.min(1000, o.pollMs ?? 1000))
+  let bell: WebSocket | null = null
+  async function listen() {
+    for (let wait = 1000; !stopped; wait = Math.min(wait * 2, 60_000)) {
+      await new Promise<void>(closed => {
+        const ws = (bell = new WebSocket(`${l.url.replace(/^http/, 'ws')}/realtime/v1/websocket?apikey=${encodeURIComponent(l.anon)}&vsn=1.0.0`)), topic = `realtime:${l.topic}`
+        let n = 1, answered = true
+        const beat = setInterval(() => { if (!answered) return ws.close(); answered = false; ws.send(JSON.stringify({ topic: 'phoenix', event: 'heartbeat', payload: {}, ref: String(++n) })) }, 25_000)
+        ws.onopen = () => ws.send(JSON.stringify({ topic, event: 'phx_join', ref: '1', join_ref: '1', payload: { config: { broadcast: { ack: false, self: false }, presence: { key: '' }, postgres_changes: [], private: false } } }))
+        ws.onmessage = ({ data }) => {
+          const m = JSON.parse(String(data))
+          answered = true
+          if (m.topic === topic && m.event === 'phx_reply' && m.ref === '1') { if (m.payload.status === 'ok') { joined = true; wait = 1000; log('Listening for the family app'); void sync() } else ws.close() }
+          else if (m.topic === topic && m.event === 'broadcast') void sync()
+          else if (m.topic === topic && (m.event === 'phx_error' || m.event === 'phx_close')) ws.close()
+        }
+        ws.onerror = () => {}
+        ws.onclose = () => { clearInterval(beat); joined = false; closed() }
+      })
+      if (!stopped) await pause(wait)
+    }
+  }
+  void followHome(); void listen()
+  return async () => {
+    stopped = true; online = false; clearInterval(tick); clearTimeout(reread); clearTimeout(soon)
+    ha?.close(); bell?.close()
+    try { await rpc(l, 'bridge_sync', { key: l.key, states: [], everything: false, ha_online: false, results, version: VERSION }) } catch { /* it will be seen as gone within 90 seconds */ }
+  }
+}
+
+if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
+  const FILE = '/data/link.json', read = <T,>(f: string): T | null => { try { return JSON.parse(readFileSync(f, 'utf8')) } catch { return null } }
+  const code = read<{ code?: string }>('/data/options.json')?.code?.trim() ?? ''
+  let saved = read<Link & { code: string }>(FILE)
+  if (code && code !== saved?.code) {
+    for (let wait = 5000; ; wait = Math.min(wait * 2, 60_000)) try {
+      saved = { ...await claim(code), code }
+      writeFileSync(FILE, JSON.stringify(saved), { mode: 0o600 })
+      console.log('Linked to the family app')
+      break
+    } catch (e) {
+      console.log((e as Error).message)
+      if (e instanceof Refused || !(e instanceof TypeError || (e as Error).name === 'TimeoutError')) break
+      await pause(wait)
+    }
+  }
+  if (!saved) { console.log('Not linked yet. Copy a link code from Settings in the family app, paste it under Configuration, save, and start this again'); process.exit(1) }
+  const stop = run({ ha: 'ws://supervisor/core/websocket', token: process.env.SUPERVISOR_TOKEN ?? '', link: saved })
+  for (const s of ['SIGTERM', 'SIGINT'] as const) process.on(s, () => void stop().finally(() => process.exit(0)))
+}
