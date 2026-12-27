@@ -1,5 +1,5 @@
 name: Home connector
-version: "1.0.0"
+version: "1.1.0"
 slug: home_connector
 description: Links Home Assistant to your family app. It only calls out, so no port is opened.
 url: https://github.com/vorprextech/home-connector

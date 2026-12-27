@@ -3,10 +3,11 @@
  * States go up when they change. A ping on a channel with an unguessable name says that a command is waiting, and the
  * command itself is fetched with this connector's own key. If pings do not work, it looks every few seconds.
  */
+import { createHash } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 
-export const VERSION = '1.0.0'
+export const VERSION = '1.1.0'
 type Data = Record<string, unknown>
 type Entity = { entity_id: string; state: string; attributes: Data }
 type Command = { id: string; domain: string; service: string; data: Data }
@@ -35,6 +36,24 @@ export function shareable(e: Entity, r?: Registered) {
 }
 export const trim = (e: Entity, area: string | null) => ({ entity_id: e.entity_id, state: e.state, area, attributes: Object.fromEntries(ATTRIBUTES.flatMap(k => (e.attributes[k] == null ? [] : [[k, e.attributes[k]]]))) })
 
+/** What the family app needs to draw the home as it is in NextFloor. Notes, Bluetooth tags, cameras and settings stay behind. */
+const DRAWN: Record<string, string[]> = {
+  rooms: ['id', 'name', 'area_id', 'points', 'floor_material', 'floor_color', 'floor_direction', 'wall_material', 'wall_splits', 'wall_thickness', 'wall_heights', 'floor_offset', 'ceiling'],
+  openings: ['id', 'room_id', 'edge', 'offset', 'wall', 'width', 'type', 'sill', 'height', 'hinge', 'leaves', 'swing', 'style', 'panes', 'opens', 'open_angle', 'color'],
+  furniture: ['id', 'type', 'x', 'z', 'rotation', 'tilt_x', 'tilt_z', 'w', 'd', 'h', 'variant', 'name', 'entity', 'fan_entity', 'color', 'material', 'mesh', 'mount_y', 'ceiling_y', 'mirror', 'stair', 'tilt', 'upright'],
+  placements: ['entity_id', 'x', 'z', 'y', 'mount', 'rotation', 'tilt', 'color', 'mesh', 'name'],
+  walls: ['id', 'a', 'b', 'thickness', 'height', 'height_end', 'bottom', 'bottom_end'],
+}
+const FLOOR = ['id', 'name', 'elevation', 'height', 'cut_height', 'layer']
+const SETTINGS = ['wall_exterior', 'wall_interior', 'wall_paint_outside', 'wall_paint_inside', 'door_color', 'furniture_colors', 'north']
+const pick = (o: Data, keys: string[]) => Object.fromEntries(keys.flatMap(k => (o?.[k] == null ? [] : [[k, o[k]]])))
+export const drawing = (b: Data) => ({
+  settings: pick(b.settings as Data, SETTINGS),
+  floors: ((b.floors ?? []) as Data[]).map(f => ({ ...pick(f, FLOOR), ...Object.fromEntries(Object.entries(DRAWN).map(([k, keys]) => [k, ((f[k] ?? []) as Data[]).map(x => pick(x, keys))])) })),
+})
+/** Models over this size in all stay behind, and are drawn as boxes. */
+const PIECE = 500_000, ROOM = 30_000_000
+
 const pause = (ms: number) => new Promise(r => setTimeout(r, ms))
 class Refused extends Error {}
 async function rpc(l: { url: string; anon: string }, name: string, body: object) {
@@ -58,7 +77,7 @@ export async function claim(code: string): Promise<Link> {
   return { url, anon, key: got.key, topic: got.topic }
 }
 
-export function run(o: { ha: string; token: string; link: Link; log?: (s: string) => void; pollMs?: number }) {
+export function run(o: { ha: string; /** Home Assistant's web address, for furniture models. */ web?: string; token: string; link: Link; log?: (s: string) => void; pollMs?: number }) {
   const log = o.log ?? console.log, l = o.link
   const states = new Map<string, Entity>(), changed = new Set<string>(), waiting = new Map<number, { ok: (v: unknown) => void; fail: (e: Error) => void }>()
   let registry = new Map<string, Registered>(), devices = new Map<string, string | null>(), results: { id: string; error: string | null }[] = []
@@ -93,7 +112,7 @@ export function run(o: { ha: string; token: string; link: Link; log?: (s: string
             try {
               await Promise.all(['state_changed', 'entity_registry_updated', 'device_registry_updated'].map(event_type => ask({ type: 'subscribe_events', event_type })))
               await readAll()
-              online = true; wait = 1000; log(`Connected to Home Assistant, ${[...states.values()].filter(e => shareable(e, registry.get(e.entity_id))).length} devices shared`); wake()
+              online = true; wait = 1000; log(`Connected to Home Assistant, ${[...states.values()].filter(e => shareable(e, registry.get(e.entity_id))).length} devices shared`); wake(); void sharePlan()
             } catch (e) { log(`Home Assistant: ${(e as Error).message}`); ws.close() }
           } else if (m.type === 'result') {
             const w = waiting.get(m.id); waiting.delete(m.id)
@@ -115,6 +134,35 @@ export function run(o: { ha: string; token: string; link: Link; log?: (s: string
       if (!stopped) await pause(wait)
     }
   }
+  /** Reads the floor plan and sends it when it has changed, and any model the family's database does not have yet. */
+  let sentPlan = '', planning = false
+  async function sharePlan() {
+    if (!online || planning || !o.web) return
+    planning = true
+    try {
+      const { building } = await ask({ type: 'nextfloor/building/get' }), drawn = drawing(building)
+      const things = drawn.floors.flatMap(f => [...(f as any).furniture, ...(f as any).placements] as Data[])
+      // Furniture from a pack is described there. Only the pieces in use are sent.
+      const packs = things.some(x => String(x.type).startsWith('pack:')) ? (await ask({ type: 'nextfloor/packs/list' })).packs as { id: string; items: Data[] }[] : []
+      const pieces = Object.fromEntries(packs.flatMap(k => k.items.map(i => [`pack:${k.id}:${i.id}`, i] as const)).filter(([k]) => things.some(x => x.type === k)).map(([k, i]) => [k, pick(i, ['size', 'mount', 'wall_y', 'mesh', 'parts', 'colors', 'light'])]))
+      const plan = { ...drawn, pieces }
+      const get = async (path: string) => { const r = await fetch(`${o.web}/api/nextfloor/${path}`, { headers: { authorization: `Bearer ${o.token}` }, signal: AbortSignal.timeout(60_000) }); return r.ok ? r : null }
+      const used = [...new Set([...things, ...Object.values(pieces)].flatMap(x => (typeof x.mesh === 'string' ? [x.mesh] : [])))]
+      const files = new Map<string, Buffer>(); let room = ROOM
+      for (const id of used) {
+        const r = await get(`mesh/${encodeURIComponent(id)}`), file = r && Buffer.from(await r.arrayBuffer())
+        if (!file || file.subarray(0, 4).toString() !== 'glTF' || file.length > room) { log(`The model ${id} ${file ? 'is too large or not a model' : 'was not found'}`); continue }
+        room -= file.length; files.set(id, file)
+      }
+      const models = [...files].map(([id, f]) => ({ id, hash: createHash('sha256').update(f).digest('hex').slice(0, 16), parts: Math.ceil(f.length / PIECE) })), all = JSON.stringify([plan, models])
+      if (all === sentPlan) return
+      const missing = await rpc(l, 'bridge_plan', { key: l.key, plan, models }) as { id: string; part: number }[]
+      for (const { id, part } of missing) await rpc(l, 'bridge_model', { key: l.key, id, hash: models.find(m => m.id === id)!.hash, part, data: files.get(id)!.subarray(part * PIECE, (part + 1) * PIECE).toString('base64') })
+      sentPlan = all
+      log(`Floor plan shared: ${plan.floors.reduce((n, f) => n + (f as any).rooms.length, 0)} rooms, ${models.length} furniture models`)
+    } catch (e) { log(`Floor plan not shared: ${(e as Error).message}`) } finally { planning = false }
+  }
+  const redraw = setInterval(() => void sharePlan(), 5 * 60_000)
   async function obey(c: Command) {
     let error: string | null = null
     if (!permitted(c)) error = 'That action is not supported'
@@ -166,7 +214,7 @@ export function run(o: { ha: string; token: string; link: Link; log?: (s: string
   }
   void followHome(); void listen()
   return async () => {
-    stopped = true; online = false; clearInterval(tick); clearTimeout(reread); clearTimeout(soon)
+    stopped = true; online = false; clearInterval(tick); clearInterval(redraw); clearTimeout(reread); clearTimeout(soon)
     ha?.close(); bell?.close()
     try { await rpc(l, 'bridge_sync', { key: l.key, states: [], everything: false, ha_online: false, results, version: VERSION }) } catch { /* it will be seen as gone within 90 seconds */ }
   }
@@ -189,6 +237,6 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
     }
   }
   if (!saved) { console.log('Not linked yet. Copy a link code from Settings in the family app, paste it under Configuration, save, and start this again'); process.exit(1) }
-  const stop = run({ ha: 'ws://supervisor/core/websocket', token: process.env.SUPERVISOR_TOKEN ?? '', link: saved })
+  const stop = run({ ha: 'ws://supervisor/core/websocket', web: 'http://supervisor/core', token: process.env.SUPERVISOR_TOKEN ?? '', link: saved })
   for (const s of ['SIGTERM', 'SIGINT'] as const) process.on(s, () => void stop().finally(() => process.exit(0)))
 }
