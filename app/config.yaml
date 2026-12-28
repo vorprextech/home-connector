@@ -1,8 +1,9 @@
-name: Home connector
-version: "1.1.0"
+name: Rumah Kita Connector
+version: "1.1.1"
+# The slug and the first address stay as they were, because Home Assistant knows an installed app by them.
 slug: home_connector
 description: Links Home Assistant to your family app. It only calls out, so no port is opened.
-url: https://github.com/vorprextech/home-connector
+url: https://github.com/vorprextech/rumah-kita-connector
 arch:
   - aarch64
   - amd64
