@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 
-export const VERSION = '1.5.1'
+export const VERSION = '1.5.2'
 type Data = Record<string, unknown>
 type Entity = { entity_id: string; state: string; attributes: Data; last_updated?: string }
 type Command = { id: string; domain: string; service: string; data: Data }
@@ -148,7 +148,7 @@ export async function claim(code: string): Promise<Link> {
   return { url, anon, key: got.key, topic: got.topic }
 }
 
-export function run(o: { ha: string; /** Home Assistant's web address, for furniture models. */ web?: string; token: string; link: Link; log?: (s: string) => void; pollMs?: number; /** The one-time routine changes, and whether they were made. */ changes?: { made: () => boolean; remember: () => void; approved?: string } }) {
+export function run(o: { ha: string; /** Home Assistant's web address, for furniture models. */ web?: string; token: string; link: Link; log?: (s: string) => void; pollMs?: number; /** How often to ask the tablet for a new song. */ askMs?: number; /** The one-time routine changes, and whether they were made. */ changes?: { made: () => boolean; remember: () => void; approved?: string } }) {
   const log = o.log ?? console.log, l = o.link
   const states = new Map<string, Entity>(), changed = new Set<string>(), waiting = new Map<number, { ok: (v: unknown) => void; fail: (e: Error) => void }>()
   let registry = new Map<string, Registered>(), devices = new Map<string, string | null>(), results: { id: string; error: string | null }[] = []
@@ -188,6 +188,18 @@ export function run(o: { ha: string; /** Home Assistant's web address, for furni
     try { const p = await rpc(l, 'bridge_music', { key: l.key }) as string | null; if (p === player) return; player = p; if (!p && states.delete(MUSIC)) { everything = true; wake() } listenIn() } catch { /* asked again in five minutes */ }
   }
   const tellTablet = (message: string, data: Data = {}) => ask({ type: 'call_service', domain: 'notify', service: `mobile_app_${player}`, service_data: { message, data: { ...data, ttl: 0, priority: 'high' } } })
+  /**
+   * A new song on the tablet is reported at once only while its "Last notification" sensor follows the music apps. Without that
+   * it can take a quarter of an hour, so ask while something plays. Google delivers 500 messages a day to a device, so stop well before.
+   */
+  let day = '', asked = 0
+  function keepAsking() {
+    const today = new Date().toISOString().slice(0, 10)
+    if (today !== day) { day = today; asked = 0 }
+    if (!online || !player || states.get(MUSIC)?.state !== 'playing' || asked >= 300 || APPS.includes(String(states.get(`sensor.${player}_last_notification`)?.attributes.package))) return
+    asked++; void tellTablet('command_update_sensors').catch(() => {})
+  }
+  const following = setInterval(keepAsking, o.askMs ?? 60_000)
   async function press(c: Command) {
     const app = states.get(MUSIC)?.attributes.app, percent = loudness(c), volume = volumeOf(states.get(`sensor.${player}_volume_level_music`))
     if (percent != null) {
@@ -327,7 +339,7 @@ export function run(o: { ha: string; /** Home Assistant's web address, for furni
   }
   void followHome(); void listen()
   return async () => {
-    stopped = true; online = false; clearInterval(tick); clearInterval(redraw); clearTimeout(reread); clearTimeout(soon)
+    stopped = true; online = false; clearInterval(tick); clearInterval(redraw); clearInterval(following); clearTimeout(reread); clearTimeout(soon)
     ha?.close(); bell?.close()
     try { await rpc(l, 'bridge_sync', { key: l.key, states: [], everything: false, ha_online: false, results, version: VERSION }) } catch { /* it will be seen as gone within 90 seconds */ }
   }
