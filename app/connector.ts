@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 
-export const VERSION = '1.2.0'
+export const VERSION = '1.3.0'
 type Data = Record<string, unknown>
 type Entity = { entity_id: string; state: string; attributes: Data }
 type Command = { id: string; domain: string; service: string; data: Data }
@@ -55,33 +55,57 @@ export const drawing = (b: Data) => ({
 const PIECE = 500_000, ROOM = 30_000_000
 
 /** The fingerprint of the one set of routine changes this version may make. Anything else in the database is refused, and the set is only ever made once. */
-export const APPROVED = 'c1329110455093ed99cea77949335e5d09a1dc6c87845e3dcf493d7a6495df32'
-type Changes = { scripts: Record<string, Data>; leaveOut: { automation: string; entity: string }[] }
-/** The same settings without one device. Nothing else is touched. */
-export function without(v: any, entity: string): any {
-  if (Array.isArray(v)) return v.map(x => without(x, entity))
-  if (!v || typeof v !== 'object') return v
-  return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, k === 'entity_id' && Array.isArray(x) ? x.filter(i => i !== entity) : without(x, entity)]))
+export const APPROVED = '4f55808959103d48117da5bef039d48c202186e2a9cd15fd36712f6cf1e6001c'
+type Routine = { kind: 'automation' | 'script'; id: string }
+type Changes = {
+  /** Steps in a routine whose brightness goes from one value to another. */
+  dim: (Routine & { from: number; to: number })[]
+  /** Lamps that go back to their last warm white from before a moment, as the first step of a routine. */
+  white: { before: string; days: number; routines: (Routine & { lamps: string[]; brightness: boolean })[] }
 }
-/** Adds the approved routines and makes the approved edits. A routine that is already there is left alone. Returns what happened to each. */
+const MARK = 'Back to white'
+export function dimmed(v: any, from: number, to: number): any {
+  if (Array.isArray(v)) return v.map(x => dimmed(x, from, to))
+  if (!v || typeof v !== 'object') return v
+  return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, k === 'brightness_pct' && x === from ? to : dimmed(x, from, to)]))
+}
+/** Makes the approved edits. Everything else in a routine stays as it was. Doing it twice changes nothing more. Returns what happened to each. */
 export async function makeChanges(body: string, web: string, token: string, approved = APPROVED) {
   if (createHash('sha256').update(body).digest('hex') !== approved) throw new Error('These changes are not the approved ones')
-  const { scripts, leaveOut } = JSON.parse(body) as Changes, done: Record<string, string> = {}
+  const { dim, white } = JSON.parse(body) as Changes, done: Record<string, unknown> = {}
   const call = async (path: string, data?: Data) => {
-    const r = await fetch(`${web}/api/config/${path}`, { method: data ? 'POST' : 'GET', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: data && JSON.stringify(data), signal: AbortSignal.timeout(20_000) })
+    const r = await fetch(`${web}/api/${path}`, { method: data ? 'POST' : 'GET', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: data && JSON.stringify(data), signal: AbortSignal.timeout(60_000) })
     if (r.status === 404 && !data) return null
-    if (!r.ok) throw new Error(`Home Assistant answered ${r.status} for ${path}: ${(await r.text()).slice(0, 200)}`)
-    return await r.json() as Data
+    if (!r.ok) throw new Error(`Home Assistant answered ${r.status} for ${path.split('?')[0]}: ${(await r.text()).slice(0, 200)}`)
+    return await r.json() as any
   }
-  for (const [id, script] of Object.entries(scripts)) {
-    if (await call(`script/config/${id}`)) { done[id] = 'already there'; continue }
-    await call(`script/config/${id}`, script); done[id] = 'added'
+  const edit = async ({ kind, id }: Routine, change: (now: any) => any) => {
+    const path = `${kind}/config/${id}`, now = await call(`config/${path}`)
+    if (!now) return 'not found'
+    const next = change(now)
+    if (JSON.stringify(now) === JSON.stringify(next)) return 'no change needed'
+    await call(`config/${path}`, next)
+    return 'changed'
   }
-  for (const { automation, entity } of leaveOut) {
-    const now = await call(`automation/config/${automation}`), next = without(now, entity)
-    if (!now) { done[automation] = 'not found'; continue }
-    if (JSON.stringify(now) === JSON.stringify(next)) { done[automation] = JSON.stringify(now).includes(`"${entity}"`) ? 'not changed: the device is not in a list' : 'device not in it'; continue }
-    await call(`automation/config/${automation}`, next); done[automation] = 'changed'
+  // The last time each lamp was on in white, before the given moment.
+  const lamps = [...new Set(white.routines.flatMap(r => r.lamps))], start = new Date(Date.parse(white.before) - white.days * 86_400_000).toISOString()
+  const past = await call(`history/period/${start}?end_time=${encodeURIComponent(white.before)}&significant_changes_only=0&filter_entity_id=${lamps.join(',')}`) as Entity[][] | null
+  const was = new Map<string, { color_temp_kelvin: number; brightness?: number }>()
+  for (const e of (past ?? []).flat()) {
+    const { color_mode, color_temp_kelvin: k, brightness: b } = e.attributes
+    if (e.state === 'on' && color_mode === 'color_temp' && typeof k === 'number') was.set(e.entity_id, { color_temp_kelvin: k, ...(typeof b === 'number' && { brightness: b }) })
+  }
+  done.white = Object.fromEntries(lamps.map(i => [i, was.get(i) ?? 'none found']))
+  for (const d of dim) done[`${d.id} brightness`] = await edit(d, now => dimmed(now, d.from, d.to))
+  for (const r of white.routines) {
+    let own = false
+    done[r.id] = await edit(r, now => {
+      const key = r.kind === 'script' ? 'sequence' : now.actions ? 'actions' : 'action', steps = [now[key] ?? []].flat().filter((x: any) => x?.alias !== MARK)
+      own = /"(color_temp_kelvin|color_temp|kelvin|hs_color|rgb_color|xy_color|color_name)"/.test(JSON.stringify(steps))
+      const first = r.lamps.flatMap(i => { const w = was.get(i); return w ? [{ alias: MARK, action: 'light.turn_on', continue_on_error: true, target: { entity_id: i }, data: r.brightness ? w : { color_temp_kelvin: w.color_temp_kelvin } }] : [] })
+      return { ...now, [key]: [...first, ...steps] }
+    })
+    if (own) done[`${r.id} note`] = 'also sets a colour itself'
   }
   return done
 }
@@ -203,7 +227,7 @@ export function run(o: { ha: string; /** Home Assistant's web address, for furni
       if (!body) return
       const done = await makeChanges(body, o.web, o.token, o.changes.approved)
       o.changes.remember(); settled = true
-      log(`Routines: ${Object.entries(done).map(([k, v]) => `${k} ${v}`).join(', ')}`)
+      log(`Routines: ${Object.entries(done).flatMap(([k, v]) => (typeof v === 'string' ? [`${k} ${v}`] : [])).join(', ')}`)
       await rpc(l, 'bridge_changes_made', { key: l.key, result: done })
     } catch (e) { log(`Routines not changed: ${(e as Error).message}`) } finally { changing = false }
   }
