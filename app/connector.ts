@@ -7,9 +7,9 @@ import { createHash } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 
-export const VERSION = '1.4.2'
+export const VERSION = '1.5.0'
 type Data = Record<string, unknown>
-type Entity = { entity_id: string; state: string; attributes: Data }
+type Entity = { entity_id: string; state: string; attributes: Data; last_updated?: string }
 type Command = { id: string; domain: string; service: string; data: Data }
 type Link = { url: string; anon: string; key: string; topic: string }
 
@@ -19,8 +19,13 @@ const SERVICES: Record<string, string[]> = {
   climate: ['turn_on', 'turn_off', 'set_temperature', 'set_hvac_mode', 'set_fan_mode'], scene: ['turn_on'], script: ['turn_on'], automation: ['trigger'],
 }
 const FIELDS = ['entity_id', 'brightness_pct', 'color_temp_kelvin', 'percentage', 'temperature', 'hvac_mode', 'fan_mode']
-export const permitted = (c: Command) => Object.hasOwn(SERVICES, c.domain) && SERVICES[c.domain].includes(c.service) && !!c.data && Object.keys(c.data).every(k => FIELDS.includes(k))
-  && [c.data.entity_id].flat().every(i => typeof i === 'string' && i.startsWith(`${c.domain}.`)) && [c.data.entity_id].flat().length > 0
+/** The music on the family's tablet, as its Home Assistant app reports it. Home Assistant has no player for it, so this one is made here. */
+export const MUSIC = 'media_player.rumah_kita_music'
+const APPS = ['com.spotify.music', 'com.google.android.apps.youtube.music']
+const PRESS: Record<string, string> = { media_play: 'play', media_pause: 'pause', media_next_track: 'next', media_previous_track: 'previous' }
+const musical = (c: Command) => c.domain === 'media_player' && Object.hasOwn(PRESS, c.service) && !!c.data && Object.keys(c.data).join() === 'entity_id' && [c.data.entity_id].flat().join() === MUSIC
+export const permitted = (c: Command) => musical(c) || Object.hasOwn(SERVICES, c.domain) && SERVICES[c.domain].includes(c.service) && !!c.data && Object.keys(c.data).every(k => FIELDS.includes(k))
+  && ![c.data.entity_id].flat().includes(MUSIC) && [c.data.entity_id].flat().every(i => typeof i === 'string' && i.startsWith(`${c.domain}.`)) && [c.data.entity_id].flat().length > 0
 
 /** `null` sends every device of that kind. A list sends only those device classes. */
 const SHARED: Record<string, string[] | null> = { light: null, switch: null, fan: null, media_player: null, climate: null, scene: null, script: null, automation: null, lock: null, binary_sensor: ['door', 'window', 'garage_door', 'opening', 'moisture'], sensor: ['temperature', 'humidity'] }
@@ -34,7 +39,21 @@ export function shareable(e: Entity, r?: Registered) {
   // A group only repeats devices that are sent on their own.
   return domain === 'scene' || !Array.isArray(e.attributes.entity_id)
 }
-export const trim = (e: Entity, area: string | null) => ({ entity_id: e.entity_id, state: e.state, area, attributes: Object.fromEntries(ATTRIBUTES.flatMap(k => (e.attributes[k] == null ? [] : [[k, e.attributes[k]]]))) })
+export const trim = (e: Entity, area: string | null) => ({ entity_id: e.entity_id, state: e.state, area, attributes: Object.fromEntries((e.entity_id === MUSIC ? ['app', 'title', 'artist', 'media_id'] : ATTRIBUTES).flatMap(k => (e.attributes[k] == null ? [] : [[k, e.attributes[k]]]))) })
+
+/**
+ * What is playing, from the tablet's "Media session" and "Last notification" sensors. Only the two music apps are read:
+ * a video, a message or anything else on the tablet stays there. A new song can reach the notification first.
+ */
+export function nowPlaying(session?: Entity, note?: Entity, before?: Entity): Entity {
+  if (!session) return { entity_id: MUSIC, state: 'unavailable', attributes: {} }
+  const a = session.attributes, text = (x: unknown) => (typeof x === 'string' && x ? x.slice(0, 200) : undefined)
+  const open = APPS.filter(p => text(a[`title_${p}`]) && !['None', 'Stopped', 'Error'].includes(String(a[`playback_state_${p}`]))), going = (p: string) => a[`playback_state_${p}`] !== 'Paused'
+  const app = open.find(going) ?? open.find(p => p === before?.attributes.app) ?? open[0]
+  if (!app || session.state === 'unavailable') return { entity_id: MUSIC, state: 'off', attributes: {} }
+  const n = note?.attributes, newer = n?.package === app && text(n['android.title']) && Date.parse(note!.last_updated ?? '') > Date.parse(session.last_updated ?? '') && n['android.title'] !== a[`title_${app}`]
+  return { entity_id: MUSIC, state: going(app) ? 'playing' : 'paused', attributes: newer ? { app, title: text(n!['android.title']), artist: text(n!['android.text']) } : { app, title: text(a[`title_${app}`]), artist: text(a[`artist_${app}`]), media_id: text(a[`media_id_${app}`]) } }
+}
 
 /** What the family app needs to draw the home as it is in NextFloor. Notes, Bluetooth tags, cameras and settings stay behind. */
 const DRAWN: Record<string, string[]> = {
@@ -138,10 +157,29 @@ export function run(o: { ha: string; /** Home Assistant's web address, for furni
     devices = new Map((ds as { id: string; area_id: string | null }[]).map(d => [d.id, d.area_id]))
     states.clear()
     for (const e of all as Entity[]) states.set(e.entity_id, e)
+    listenIn()
     everything = true
   }
   const area = (entity: string) => { const r = registry.get(entity); return r?.area_id ?? (r?.device_id ? devices.get(r.device_id) ?? null : null) }
   const wake = () => { soon ??= setTimeout(() => { soon = undefined; void sync() }, 150) }
+  /** The tablet that plays the family's music, named in their database. Nobody else's phone is ever read. */
+  let player: string | null = null
+  function listenIn() {
+    if (!player) return
+    const before = states.get(MUSIC), now = nowPlaying(states.get(`sensor.${player}_media_session`), states.get(`sensor.${player}_last_notification`), before)
+    if (JSON.stringify(before) === JSON.stringify(now)) return
+    states.set(MUSIC, now); changed.add(MUSIC); wake()
+  }
+  async function findPlayer() {
+    try { const p = await rpc(l, 'bridge_music', { key: l.key }) as string | null; if (p === player) return; player = p; if (!p && states.delete(MUSIC)) { everything = true; wake() } listenIn() } catch { /* asked again in five minutes */ }
+  }
+  const tellTablet = (message: string, data: Data = {}) => ask({ type: 'call_service', domain: 'notify', service: `mobile_app_${player}`, service_data: { message, data: { ...data, ttl: 0, priority: 'high' } } })
+  async function press(c: Command) {
+    const app = states.get(MUSIC)?.attributes.app
+    if (!player || !app) throw new Error('No music is open on the tablet')
+    await tellTablet('command_media', { media_command: PRESS[c.service], media_package_name: app })
+    setTimeout(() => void tellTablet('command_update_sensors').catch(() => {}), 1500)
+  }
   async function followHome() {
     for (let wait = 1000; !stopped; wait = Math.min(wait * 2, 60_000)) {
       await new Promise<void>(closed => {
@@ -154,7 +192,7 @@ export function run(o: { ha: string; /** Home Assistant's web address, for furni
             try {
               await Promise.all(['state_changed', 'entity_registry_updated', 'device_registry_updated'].map(event_type => ask({ type: 'subscribe_events', event_type })))
               await readAll()
-              online = true; wait = 1000; log(`Connected to Home Assistant, ${[...states.values()].filter(e => shareable(e, registry.get(e.entity_id))).length} devices shared`); wake(); void sharePlan(); void change()
+              online = true; wait = 1000; log(`Connected to Home Assistant, ${[...states.values()].filter(e => shareable(e, registry.get(e.entity_id))).length} devices shared`); wake(); void sharePlan(); void change(); void findPlayer()
             } catch (e) { log(`Home Assistant: ${(e as Error).message}`); ws.close() }
           } else if (m.type === 'result') {
             const w = waiting.get(m.id); waiting.delete(m.id)
@@ -164,6 +202,7 @@ export function run(o: { ha: string; /** Home Assistant's web address, for furni
             if (!new_state) { states.delete(entity_id); everything = true; return wake() }
             const before = states.get(entity_id), r = registry.get(entity_id)
             states.set(entity_id, new_state)
+            if (player && entity_id.startsWith(`sensor.${player}_`)) listenIn()
             if (shareable(new_state, r) && (!before || JSON.stringify(trim(before, null)) !== JSON.stringify(trim(new_state, null)))) { changed.add(entity_id); wake() }
           } else if (m.type === 'event') { clearTimeout(reread); reread = setTimeout(() => void readAll().then(wake, () => {}), 2000) }
         }
@@ -217,11 +256,11 @@ export function run(o: { ha: string; /** Home Assistant's web address, for furni
       await rpc(l, 'bridge_change_set_made', { key: l.key, hash: APPROVED, result: done })
     } catch (e) { log(`Routines not changed: ${(e as Error).message}`) } finally { changing = false }
   }
-  const redraw = setInterval(() => { void sharePlan(); void change() }, 5 * 60_000)
+  const redraw = setInterval(() => { void sharePlan(); void change(); void findPlayer() }, 5 * 60_000)
   async function obey(c: Command) {
     let error: string | null = null
     if (!permitted(c)) error = 'That action is not supported'
-    else try { await ask({ type: 'call_service', domain: c.domain, service: c.service, service_data: c.data }) } catch (e) { error = (e as Error).message }
+    else try { if (musical(c)) await press(c); else await ask({ type: 'call_service', domain: c.domain, service: c.service, service_data: c.data }) } catch (e) { error = (e as Error).message }
     results.push({ id: c.id, error }); wake()
   }
 
