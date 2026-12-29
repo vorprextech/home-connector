@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 
-export const VERSION = '1.4.0'
+export const VERSION = '1.4.1'
 type Data = Record<string, unknown>
 type Entity = { entity_id: string; state: string; attributes: Data }
 type Command = { id: string; domain: string; service: string; data: Data }
@@ -55,7 +55,7 @@ export const drawing = (b: Data) => ({
 const PIECE = 500_000, ROOM = 30_000_000
 
 /** The fingerprint of the one set of routine changes this version may make. Anything else in the database is refused, and the set is only ever made once. */
-export const APPROVED = '6c3178af23bcb8343efa85d43717ff9ad28860ce92cd4ea34ffab5ec9df08f1a'
+export const APPROVED = 'f74100404239e1f5600d61834ac22820ea84307ae7e2dc9932cb0eb6f911b3f9'
 type Routine = { kind: 'automation' | 'script'; id: string }
 type Changes = {
   /** The white and the brightness that the family chose for each lamp. */
