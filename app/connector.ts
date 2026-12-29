@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 
-export const VERSION = '1.1.1'
+export const VERSION = '1.2.0'
 type Data = Record<string, unknown>
 type Entity = { entity_id: string; state: string; attributes: Data }
 type Command = { id: string; domain: string; service: string; data: Data }
@@ -54,6 +54,38 @@ export const drawing = (b: Data) => ({
 /** Models over this size in all stay behind, and are drawn as boxes. */
 const PIECE = 500_000, ROOM = 30_000_000
 
+/** The fingerprint of the one set of routine changes this version may make. Anything else in the database is refused, and the set is only ever made once. */
+export const APPROVED = 'c1329110455093ed99cea77949335e5d09a1dc6c87845e3dcf493d7a6495df32'
+type Changes = { scripts: Record<string, Data>; leaveOut: { automation: string; entity: string }[] }
+/** The same settings without one device. Nothing else is touched. */
+export function without(v: any, entity: string): any {
+  if (Array.isArray(v)) return v.map(x => without(x, entity))
+  if (!v || typeof v !== 'object') return v
+  return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, k === 'entity_id' && Array.isArray(x) ? x.filter(i => i !== entity) : without(x, entity)]))
+}
+/** Adds the approved routines and makes the approved edits. A routine that is already there is left alone. Returns what happened to each. */
+export async function makeChanges(body: string, web: string, token: string, approved = APPROVED) {
+  if (createHash('sha256').update(body).digest('hex') !== approved) throw new Error('These changes are not the approved ones')
+  const { scripts, leaveOut } = JSON.parse(body) as Changes, done: Record<string, string> = {}
+  const call = async (path: string, data?: Data) => {
+    const r = await fetch(`${web}/api/config/${path}`, { method: data ? 'POST' : 'GET', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: data && JSON.stringify(data), signal: AbortSignal.timeout(20_000) })
+    if (r.status === 404 && !data) return null
+    if (!r.ok) throw new Error(`Home Assistant answered ${r.status} for ${path}: ${(await r.text()).slice(0, 200)}`)
+    return await r.json() as Data
+  }
+  for (const [id, script] of Object.entries(scripts)) {
+    if (await call(`script/config/${id}`)) { done[id] = 'already there'; continue }
+    await call(`script/config/${id}`, script); done[id] = 'added'
+  }
+  for (const { automation, entity } of leaveOut) {
+    const now = await call(`automation/config/${automation}`), next = without(now, entity)
+    if (!now) { done[automation] = 'not found'; continue }
+    if (JSON.stringify(now) === JSON.stringify(next)) { done[automation] = JSON.stringify(now).includes(`"${entity}"`) ? 'not changed: the device is not in a list' : 'device not in it'; continue }
+    await call(`automation/config/${automation}`, next); done[automation] = 'changed'
+  }
+  return done
+}
+
 const pause = (ms: number) => new Promise(r => setTimeout(r, ms))
 class Refused extends Error {}
 async function rpc(l: { url: string; anon: string }, name: string, body: object) {
@@ -77,7 +109,7 @@ export async function claim(code: string): Promise<Link> {
   return { url, anon, key: got.key, topic: got.topic }
 }
 
-export function run(o: { ha: string; /** Home Assistant's web address, for furniture models. */ web?: string; token: string; link: Link; log?: (s: string) => void; pollMs?: number }) {
+export function run(o: { ha: string; /** Home Assistant's web address, for furniture models. */ web?: string; token: string; link: Link; log?: (s: string) => void; pollMs?: number; /** The one-time routine changes, and whether they were made. */ changes?: { made: () => boolean; remember: () => void; approved?: string } }) {
   const log = o.log ?? console.log, l = o.link
   const states = new Map<string, Entity>(), changed = new Set<string>(), waiting = new Map<number, { ok: (v: unknown) => void; fail: (e: Error) => void }>()
   let registry = new Map<string, Registered>(), devices = new Map<string, string | null>(), results: { id: string; error: string | null }[] = []
@@ -112,7 +144,7 @@ export function run(o: { ha: string; /** Home Assistant's web address, for furni
             try {
               await Promise.all(['state_changed', 'entity_registry_updated', 'device_registry_updated'].map(event_type => ask({ type: 'subscribe_events', event_type })))
               await readAll()
-              online = true; wait = 1000; log(`Connected to Home Assistant, ${[...states.values()].filter(e => shareable(e, registry.get(e.entity_id))).length} devices shared`); wake(); void sharePlan()
+              online = true; wait = 1000; log(`Connected to Home Assistant, ${[...states.values()].filter(e => shareable(e, registry.get(e.entity_id))).length} devices shared`); wake(); void sharePlan(); void change()
             } catch (e) { log(`Home Assistant: ${(e as Error).message}`); ws.close() }
           } else if (m.type === 'result') {
             const w = waiting.get(m.id); waiting.delete(m.id)
@@ -162,7 +194,20 @@ export function run(o: { ha: string; /** Home Assistant's web address, for furni
       log(`Floor plan shared: ${plan.floors.reduce((n, f) => n + (f as any).rooms.length, 0)} rooms, ${models.length} furniture models`)
     } catch (e) { log(`Floor plan not shared: ${(e as Error).message}`) } finally { planning = false }
   }
-  const redraw = setInterval(() => void sharePlan(), 5 * 60_000)
+  let changing = false, settled = o.changes?.made() ?? true
+  async function change() {
+    if (!online || changing || settled || !o.web || !o.changes) return
+    changing = true
+    try {
+      const body = await rpc(l, 'bridge_changes', { key: l.key }) as string | null
+      if (!body) return
+      const done = await makeChanges(body, o.web, o.token, o.changes.approved)
+      o.changes.remember(); settled = true
+      log(`Routines: ${Object.entries(done).map(([k, v]) => `${k} ${v}`).join(', ')}`)
+      await rpc(l, 'bridge_changes_made', { key: l.key, result: done })
+    } catch (e) { log(`Routines not changed: ${(e as Error).message}`) } finally { changing = false }
+  }
+  const redraw = setInterval(() => { void sharePlan(); void change() }, 5 * 60_000)
   async function obey(c: Command) {
     let error: string | null = null
     if (!permitted(c)) error = 'That action is not supported'
@@ -221,7 +266,7 @@ export function run(o: { ha: string; /** Home Assistant's web address, for furni
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
-  const FILE = '/data/link.json', read = <T,>(f: string): T | null => { try { return JSON.parse(readFileSync(f, 'utf8')) } catch { return null } }
+  const FILE = '/data/link.json', CHANGES = '/data/changes.json', read = <T,>(f: string): T | null => { try { return JSON.parse(readFileSync(f, 'utf8')) } catch { return null } }
   const code = read<{ code?: string }>('/data/options.json')?.code?.trim() ?? ''
   let saved = read<Link & { code: string }>(FILE)
   if (code && code !== saved?.code) {
@@ -237,6 +282,6 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
     }
   }
   if (!saved) { console.log('Not linked yet. Copy a link code from Settings in the family app, paste it under Configuration, save, and start this again'); process.exit(1) }
-  const stop = run({ ha: 'ws://supervisor/core/websocket', web: 'http://supervisor/core', token: process.env.SUPERVISOR_TOKEN ?? '', link: saved })
+  const stop = run({ ha: 'ws://supervisor/core/websocket', web: 'http://supervisor/core', token: process.env.SUPERVISOR_TOKEN ?? '', link: saved, changes: { made: () => read<string>(CHANGES) === APPROVED, remember: () => writeFileSync(CHANGES, JSON.stringify(APPROVED)) } })
   for (const s of ['SIGTERM', 'SIGINT'] as const) process.on(s, () => void stop().finally(() => process.exit(0)))
 }

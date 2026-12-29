@@ -1,5 +1,5 @@
 name: Rumah Kita Connector
-version: "1.1.1"
+version: "1.2.0"
 # The slug and the first address stay as they were, because Home Assistant knows an installed app by them.
 slug: home_connector
 description: Links Home Assistant to your family app. It only calls out, so no port is opened.
