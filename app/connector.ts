@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 
-export const VERSION = '1.4.1'
+export const VERSION = '1.4.2'
 type Data = Record<string, unknown>
 type Entity = { entity_id: string; state: string; attributes: Data }
 type Command = { id: string; domain: string; service: string; data: Data }
@@ -55,15 +55,15 @@ export const drawing = (b: Data) => ({
 const PIECE = 500_000, ROOM = 30_000_000
 
 /** The fingerprint of the one set of routine changes this version may make. Anything else in the database is refused, and the set is only ever made once. */
-export const APPROVED = 'f74100404239e1f5600d61834ac22820ea84307ae7e2dc9932cb0eb6f911b3f9'
+export const APPROVED = '1a3254741420db52de141139dd8bd0e019652e8cb8f99c24eb1e2a525d12144d'
 type Routine = { kind: 'automation' | 'script'; id: string }
 type Changes = {
   /** The white and the brightness that the family chose for each lamp. */
   white: Record<string, { color_temp_kelvin: number; brightness: number }>
   /** Routines that start by putting these lamps back to their white. */
-  routines: (Routine & { lamps: string[]; brightness: boolean })[]
+  routines: (Routine & { lamps: string[]; brightness: boolean; /** Lights and plugs that it also switches on. */ on?: string[] })[]
 }
-const MARK = 'Back to white'
+const MARK = 'Back to white', ALSO = 'Also on'
 /** Makes the approved edits. Everything else in a routine stays as it was. Doing it twice changes nothing more. Returns what happened to each. */
 export async function makeChanges(body: string, web: string, token: string, approved = APPROVED) {
   if (createHash('sha256').update(body).digest('hex') !== approved) throw new Error('These changes are not the approved ones')
@@ -85,10 +85,11 @@ export async function makeChanges(body: string, web: string, token: string, appr
   for (const r of routines) {
     let own = false
     done[r.id] = await edit(r, now => {
-      const key = r.kind === 'script' ? 'sequence' : now.actions ? 'actions' : 'action', steps = [now[key] ?? []].flat().filter((x: any) => x?.alias !== MARK)
+      const key = r.kind === 'script' ? 'sequence' : now.actions ? 'actions' : 'action', steps = [now[key] ?? []].flat().filter((x: any) => x?.alias !== MARK && x?.alias !== ALSO)
       own = /"(color_temp_kelvin|color_temp|kelvin|hs_color|rgb_color|xy_color|color_name)"/.test(JSON.stringify(steps))
       const first = r.lamps.flatMap(i => { const w = white[i]; return w ? [{ alias: MARK, action: 'light.turn_on', continue_on_error: true, target: { entity_id: i }, data: r.brightness ? w : { color_temp_kelvin: w.color_temp_kelvin } }] : [] })
-      return { ...now, [key]: [...first, ...steps] }
+      const also = ['light', 'switch'].flatMap(d => { const ids = (r.on ?? []).filter(i => i.startsWith(`${d}.`)); return ids.length ? [{ alias: ALSO, action: `${d}.turn_on`, continue_on_error: true, target: { entity_id: ids } }] : [] })
+      return { ...now, [key]: [...first, ...steps, ...also] }
     })
     if (own) done[`${r.id} note`] = 'also sets a colour itself'
   }
