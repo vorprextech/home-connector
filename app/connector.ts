@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 
-export const VERSION = '1.5.0'
+export const VERSION = '1.5.1'
 type Data = Record<string, unknown>
 type Entity = { entity_id: string; state: string; attributes: Data; last_updated?: string }
 type Command = { id: string; domain: string; service: string; data: Data }
@@ -23,7 +23,11 @@ const FIELDS = ['entity_id', 'brightness_pct', 'color_temp_kelvin', 'percentage'
 export const MUSIC = 'media_player.rumah_kita_music'
 const APPS = ['com.spotify.music', 'com.google.android.apps.youtube.music']
 const PRESS: Record<string, string> = { media_play: 'play', media_pause: 'pause', media_next_track: 'next', media_previous_track: 'previous' }
-const musical = (c: Command) => c.domain === 'media_player' && Object.hasOwn(PRESS, c.service) && !!c.data && Object.keys(c.data).join() === 'entity_id' && [c.data.entity_id].flat().join() === MUSIC
+/** Turning the music on at a percentage sets the tablet's volume. */
+const loudness = (c: Command) => (c.service === 'turn_on' && typeof c.data?.percentage === 'number' && c.data.percentage >= 0 && c.data.percentage <= 100 ? c.data.percentage : null)
+/** Turning it on without one asks the tablet to report now, because by itself that can take a quarter of an hour. */
+const fresh = (c: Command) => c.service === 'turn_on' && !!c.data && Object.keys(c.data).join() === 'entity_id'
+const musical = (c: Command) => c.domain === 'media_player' && !!c.data && (loudness(c) != null ? Object.keys(c.data).sort().join() === 'entity_id,percentage' : (fresh(c) || Object.hasOwn(PRESS, c.service)) && Object.keys(c.data).join() === 'entity_id') && [c.data.entity_id].flat().join() === MUSIC
 export const permitted = (c: Command) => musical(c) || Object.hasOwn(SERVICES, c.domain) && SERVICES[c.domain].includes(c.service) && !!c.data && Object.keys(c.data).every(k => FIELDS.includes(k))
   && ![c.data.entity_id].flat().includes(MUSIC) && [c.data.entity_id].flat().every(i => typeof i === 'string' && i.startsWith(`${c.domain}.`)) && [c.data.entity_id].flat().length > 0
 
@@ -39,7 +43,7 @@ export function shareable(e: Entity, r?: Registered) {
   // A group only repeats devices that are sent on their own.
   return domain === 'scene' || !Array.isArray(e.attributes.entity_id)
 }
-export const trim = (e: Entity, area: string | null) => ({ entity_id: e.entity_id, state: e.state, area, attributes: Object.fromEntries((e.entity_id === MUSIC ? ['app', 'title', 'artist', 'media_id'] : ATTRIBUTES).flatMap(k => (e.attributes[k] == null ? [] : [[k, e.attributes[k]]]))) })
+export const trim = (e: Entity, area: string | null) => ({ entity_id: e.entity_id, state: e.state, area, attributes: Object.fromEntries((e.entity_id === MUSIC ? ['app', 'title', 'artist', 'media_id', 'volume', 'heard'] : ATTRIBUTES).flatMap(k => (e.attributes[k] == null ? [] : [[k, e.attributes[k]]]))) })
 
 /**
  * What is playing, from the tablet's "Media session" and "Last notification" sensors. Only the two music apps are read:
@@ -53,6 +57,12 @@ export function nowPlaying(session?: Entity, note?: Entity, before?: Entity): En
   if (!app || session.state === 'unavailable') return { entity_id: MUSIC, state: 'off', attributes: {} }
   const n = note?.attributes, newer = n?.package === app && text(n['android.title']) && Date.parse(note!.last_updated ?? '') > Date.parse(session.last_updated ?? '') && n['android.title'] !== a[`title_${app}`]
   return { entity_id: MUSIC, state: going(app) ? 'playing' : 'paused', attributes: newer ? { app, title: text(n!['android.title']), artist: text(n!['android.text']) } : { app, title: text(a[`title_${app}`]), artist: text(a[`artist_${app}`]), media_id: text(a[`media_id_${app}`]) } }
+}
+
+/** The tablet's music volume in steps of its own, from its "Volume level music" sensor. Null while that is switched off. */
+export function volumeOf(e?: Entity) {
+  const now = Number(e?.state), max = Number(e?.attributes.max)
+  return e && max > 0 && now >= 0 && now <= max ? { max, percent: Math.round((now / max) * 100) } : null
 }
 
 /** What the family app needs to draw the home as it is in NextFloor. Notes, Bluetooth tags, cameras and settings stay behind. */
@@ -166,7 +176,11 @@ export function run(o: { ha: string; /** Home Assistant's web address, for furni
   let player: string | null = null
   function listenIn() {
     if (!player) return
-    const before = states.get(MUSIC), now = nowPlaying(states.get(`sensor.${player}_media_session`), states.get(`sensor.${player}_last_notification`), before)
+    const before = states.get(MUSIC), volume = volumeOf(states.get(`sensor.${player}_volume_level_music`)), now = nowPlaying(states.get(`sensor.${player}_media_session`), states.get(`sensor.${player}_last_notification`), before)
+    if (volume) now.attributes.volume = volume.percent
+    // Which of the tablet's sensors are on and when they last spoke, to find out why a song is missing. No names of anything.
+    const session = states.get(`sensor.${player}_media_session`), note = states.get(`sensor.${player}_last_notification`)
+    now.attributes.heard = { session: session && [session.state, session.attributes.total_media_session_count ?? null, session.last_updated ?? null], music: APPS.map(p => session?.attributes[`playback_state_${p}`] ?? null), note: note && [APPS.includes(String(note.attributes.package)), note.last_updated ?? null], volume: !!volume }
     if (JSON.stringify(before) === JSON.stringify(now)) return
     states.set(MUSIC, now); changed.add(MUSIC); wake()
   }
@@ -175,7 +189,12 @@ export function run(o: { ha: string; /** Home Assistant's web address, for furni
   }
   const tellTablet = (message: string, data: Data = {}) => ask({ type: 'call_service', domain: 'notify', service: `mobile_app_${player}`, service_data: { message, data: { ...data, ttl: 0, priority: 'high' } } })
   async function press(c: Command) {
-    const app = states.get(MUSIC)?.attributes.app
+    const app = states.get(MUSIC)?.attributes.app, percent = loudness(c), volume = volumeOf(states.get(`sensor.${player}_volume_level_music`))
+    if (percent != null) {
+      if (!volume) throw new Error('The tablet does not share its volume')
+      return tellTablet('command_volume_level', { media_stream: 'music_stream', command: Math.round((percent / 100) * volume.max) })
+    }
+    if (player && fresh(c)) return tellTablet('command_update_sensors')
     if (!player || !app) throw new Error('No music is open on the tablet')
     await tellTablet('command_media', { media_command: PRESS[c.service], media_package_name: app })
     setTimeout(() => void tellTablet('command_update_sensors').catch(() => {}), 1500)
