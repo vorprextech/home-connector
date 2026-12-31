@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 
-export const VERSION = '1.5.2'
+export const VERSION = '1.5.3'
 type Data = Record<string, unknown>
 type Entity = { entity_id: string; state: string; attributes: Data; last_updated?: string }
 type Command = { id: string; domain: string; service: string; data: Data }
@@ -84,19 +84,41 @@ export const drawing = (b: Data) => ({
 const PIECE = 500_000, ROOM = 30_000_000
 
 /** The fingerprint of the one set of routine changes this version may make. Anything else in the database is refused, and the set is only ever made once. */
-export const APPROVED = '1a3254741420db52de141139dd8bd0e019652e8cb8f99c24eb1e2a525d12144d'
+export const APPROVED = '480a7759c9764f79bcdb596e95c5c9ba7577f60a0487ff97e9fe30cf6dbc28c5'
 type Routine = { kind: 'automation' | 'script'; id: string }
 type Changes = {
   /** The white and the brightness that the family chose for each lamp. */
-  white: Record<string, { color_temp_kelvin: number; brightness: number }>
+  white?: Record<string, { color_temp_kelvin: number; brightness: number }>
   /** Routines that start by putting these lamps back to their white. */
-  routines: (Routine & { lamps: string[]; brightness: boolean; /** Lights and plugs that it also switches on. */ on?: string[] })[]
+  routines?: (Routine & { lamps: string[]; brightness: boolean; /** Lights and plugs that it also switches on. */ on?: string[] })[]
+  /** A device that no routine may switch off by itself, because the power point that feeds it is switched off instead. `also` are other names it goes by, such as its group and room, which are only reported. */
+  spare?: { entity: string; power: string; also: string[] }
+}
+/** Takes one device out of every "turn off" step. Steps that switch it on, and its place in conditions, stay. A step that was only for this device is switched off, not removed. */
+export function spared(v: any, entity: string): any {
+  if (Array.isArray(v)) return v.map(x => spared(x, entity))
+  if (!v || typeof v !== 'object') return v
+  const step = Object.fromEntries(Object.entries(v).map(([k, x]) => [k, spared(x, entity)])) as any
+  if (!/\.turn_off$/.test(String(v.action ?? v.service ?? ''))) return step
+  let gone = false, left = 0
+  for (const at of [step, step.target, step.data]) {
+    if (!at || typeof at !== 'object') continue
+    if (at.entity_id != null) {
+      const ids = (Array.isArray(at.entity_id) ? at.entity_id : String(at.entity_id).split(',').map(i => i.trim())) as string[], keep = ids.filter(i => i !== entity)
+      if (keep.length < ids.length) { gone = true; if (keep.length) at.entity_id = keep }
+      left += keep.length
+    }
+    for (const k of ['area_id', 'device_id', 'floor_id', 'label_id']) if (at[k]?.length) left++
+  }
+  if (!gone) return step
+  if (left) { for (const at of [step, step.target, step.data]) if (at && [at.entity_id].flat().every((i: unknown) => i === entity)) delete at.entity_id; return step }
+  return { ...v, enabled: false }
 }
 const MARK = 'Back to white', ALSO = 'Also on'
 /** Makes the approved edits. Everything else in a routine stays as it was. Doing it twice changes nothing more. Returns what happened to each. */
 export async function makeChanges(body: string, web: string, token: string, approved = APPROVED) {
   if (createHash('sha256').update(body).digest('hex') !== approved) throw new Error('These changes are not the approved ones')
-  const { white, routines } = JSON.parse(body) as Changes, done: Record<string, unknown> = {}
+  const { white = {}, routines = [], spare } = JSON.parse(body) as Changes, done: Record<string, unknown> = {}
   const call = async (path: string, data?: Data) => {
     const r = await fetch(`${web}/api/${path}`, { method: data ? 'POST' : 'GET', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: data && JSON.stringify(data), signal: AbortSignal.timeout(60_000) })
     if (r.status === 404 && !data) return null
@@ -121,6 +143,25 @@ export async function makeChanges(body: string, web: string, token: string, appr
       return { ...now, [key]: [...first, ...steps, ...also] }
     })
     if (own) done[`${r.id} note`] = 'also sets a colour itself'
+  }
+  if (spare) {
+    const all = (await call('states') ?? []) as Entity[]
+    for (const e of all) {
+      const [kind, name] = e.entity_id.split('.')
+      if (kind !== 'automation' && kind !== 'script') continue
+      const id = kind === 'script' ? name : String(e.attributes.id ?? '')
+      if (!id) { done[e.entity_id] = 'cannot be read'; continue }
+      let seen = ''
+      const how = await edit({ kind, id }, now => {
+        const next = spared(now, spare.entity), text = JSON.stringify(now), others = spare.also.filter(i => text.includes(`"${i}"`))
+        seen = [...(text.includes(`"${spare.entity}"`) ? ['names it'] : []), ...others.map(i => `uses ${i}`), ...(text.includes('"device_id"') ? ['has device steps'] : [])].join(', ')
+        // Without its power point in the same routine it would stay on, so that one is left for a person to decide.
+        if (JSON.stringify(next) !== text && !text.includes(`"${spare.power}"`)) { seen += ', left alone: its power point is not in it'; return now }
+        return next
+      })
+      if (how === 'not found') done[e.entity_id] = 'cannot be read'
+      else if (how === 'changed' || seen) done[e.entity_id] = [how, seen].filter(Boolean).join(': ')
+    }
   }
   return done
 }
