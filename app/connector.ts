@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 
-export const VERSION = '1.5.3'
+export const VERSION = '1.5.4'
 type Data = Record<string, unknown>
 type Entity = { entity_id: string; state: string; attributes: Data; last_updated?: string }
 type Command = { id: string; domain: string; service: string; data: Data }
@@ -84,7 +84,7 @@ export const drawing = (b: Data) => ({
 const PIECE = 500_000, ROOM = 30_000_000
 
 /** The fingerprint of the one set of routine changes this version may make. Anything else in the database is refused, and the set is only ever made once. */
-export const APPROVED = '480a7759c9764f79bcdb596e95c5c9ba7577f60a0487ff97e9fe30cf6dbc28c5'
+export const APPROVED = 'c7278db785c96ccfe7ae128617a6a5a2819109515c2afc1d4ab15c051172bd8d'
 type Routine = { kind: 'automation' | 'script'; id: string }
 type Changes = {
   /** The white and the brightness that the family chose for each lamp. */
@@ -93,6 +93,8 @@ type Changes = {
   routines?: (Routine & { lamps: string[]; brightness: boolean; /** Lights and plugs that it also switches on. */ on?: string[] })[]
   /** A device that no routine may switch off by itself, because the power point that feeds it is switched off instead. `also` are other names it goes by, such as its group and room, which are only reported. */
   spare?: { entity: string; power: string; also: string[] }
+  /** Light strips that stay dark, yet say they are on, when they are switched on with the same colour and brightness as last time. These routines first switch them on plainly, then set a slightly different light, so that the routine's own light always counts as a change. */
+  rouse?: (Routine & { lights: Record<string, Data> })[]
 }
 /** Takes one device out of every "turn off" step. Steps that switch it on, and its place in conditions, stay. A step that was only for this device is switched off, not removed. */
 export function spared(v: any, entity: string): any {
@@ -114,11 +116,11 @@ export function spared(v: any, entity: string): any {
   if (left) { for (const at of [step, step.target, step.data]) if (at && [at.entity_id].flat().every((i: unknown) => i === entity)) delete at.entity_id; return step }
   return { ...v, enabled: false }
 }
-const MARK = 'Back to white', ALSO = 'Also on'
+const MARK = 'Back to white', ALSO = 'Also on', ROUSE = 'Wake the light strips'
 /** Makes the approved edits. Everything else in a routine stays as it was. Doing it twice changes nothing more. Returns what happened to each. */
 export async function makeChanges(body: string, web: string, token: string, approved = APPROVED) {
   if (createHash('sha256').update(body).digest('hex') !== approved) throw new Error('These changes are not the approved ones')
-  const { white = {}, routines = [], spare } = JSON.parse(body) as Changes, done: Record<string, unknown> = {}
+  const { white = {}, routines = [], spare, rouse } = JSON.parse(body) as Changes, done: Record<string, unknown> = {}
   const call = async (path: string, data?: Data) => {
     const r = await fetch(`${web}/api/${path}`, { method: data ? 'POST' : 'GET', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: data && JSON.stringify(data), signal: AbortSignal.timeout(60_000) })
     if (r.status === 404 && !data) return null
@@ -143,6 +145,21 @@ export async function makeChanges(body: string, web: string, token: string, appr
       return { ...now, [key]: [...first, ...steps, ...also] }
     })
     if (own) done[`${r.id} note`] = 'also sets a colour itself'
+  }
+  if (rouse) {
+    for (const r of rouse) done[r.id] = await edit(r, now => {
+      const key = r.kind === 'script' ? 'sequence' : now.actions ? 'actions' : 'action', on = (entity_id: string | string[], data?: Data) => ({ alias: ROUSE, action: 'light.turn_on', continue_on_error: true, target: { entity_id }, ...(data && { data }) })
+      return { ...now, [key]: [on(Object.keys(r.lights)), { alias: ROUSE, delay: { milliseconds: 500 } }, ...Object.entries(r.lights).map(([i, light]) => on(i, light)), ...[now[key] ?? []].flat().filter((x: any) => x?.alias !== ROUSE)] }
+    })
+    // Any other routine that names the strips is only reported.
+    const strips = [...new Set(rouse.flatMap(r => Object.keys(r.lights)))]
+    for (const e of (await call('states') ?? []) as Entity[]) {
+      const [kind, name] = e.entity_id.split('.'), id = kind === 'script' ? name : String(e.attributes.id ?? '')
+      if ((kind !== 'automation' && kind !== 'script') || rouse.some(r => r.kind === kind && r.id === id)) continue
+      const text = id ? JSON.stringify(await call(`config/${kind}/config/${id}`) ?? '') : ''
+      if (!text) done[e.entity_id] = 'cannot be read'
+      else if (strips.some(i => text.includes(`"${i}"`))) done[e.entity_id] = `names them${/"(color_temp_kelvin|color_temp|kelvin|hs_color|rgb_color|xy_color|color_name|brightness|brightness_pct)"/.test(text) ? ', sets a light' : ''}${/turn_on|toggle/.test(text) ? ', switches on' : ''}`
+    }
   }
   if (spare) {
     const all = (await call('states') ?? []) as Entity[]
